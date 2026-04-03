@@ -18,9 +18,9 @@ PERCEPTION_DETECTIONS_PATH="${PERCEPTION_DETECTIONS_PATH:-}"
 DETECTOR_BACKEND="${DETECTOR_BACKEND:-}"
 DETECTOR_URL="${DETECTOR_URL:-}"
 
-EXTRA_ARGS=()
+USE_REAL_BACKEND=0
 if [[ "$CAPABILITY_REAL_BACKEND" == "1" || "$CAPABILITY_REAL_BACKEND" == "true" || "$CAPABILITY_REAL_BACKEND" == "yes" ]]; then
-    EXTRA_ARGS+=(--real-backend)
+    USE_REAL_BACKEND=1
     echo "Starting capability stack in real-backend mode on http://${CAPABILITY_SERVER_HOST}:${CAPABILITY_SERVER_PORT}"
 else
     echo "Starting capability stack in mock mode on http://${CAPABILITY_SERVER_HOST}:${CAPABILITY_SERVER_PORT}"
@@ -38,4 +38,14 @@ if [ -n "$DETECTOR_URL" ]; then
     echo "Detector URL: $DETECTOR_URL"
 fi
 cd "$PROJECT_DIR"
-uv run python -m capabilities.server --host "$CAPABILITY_SERVER_HOST" --port "$CAPABILITY_SERVER_PORT" "${EXTRA_ARGS[@]}"
+
+# The native GR00T setup exports a conda PYTHONPATH for Python 3.10.
+# The capability stack runs from this repo's uv-managed project venv,
+# so that inherited PYTHONPATH must be cleared to avoid mixed ABI imports.
+unset PYTHONPATH
+
+if [[ "$USE_REAL_BACKEND" == "1" ]]; then
+    uv run python -m capabilities.server --host "$CAPABILITY_SERVER_HOST" --port "$CAPABILITY_SERVER_PORT" --real-backend
+else
+    uv run python -m capabilities.server --host "$CAPABILITY_SERVER_HOST" --port "$CAPABILITY_SERVER_PORT"
+fi

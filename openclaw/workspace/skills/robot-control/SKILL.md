@@ -66,6 +66,33 @@ curl -s -X POST http://localhost:8765/move \
   -d '{"vx": 0.0, "vy": 0.0, "vyaw": 0.4}'
 ```
 
+## Wave hello
+
+This uses the arm IK endpoint only, so it does **not** require hand support.
+
+For direct commands like "wave", "wave at me", "say hello", or "raise your hand":
+- execute this endpoint immediately
+- do not answer with a capability explanation unless the bridge returns an error
+- do not say hand support is required
+
+```bash
+curl -s -X POST http://localhost:8765/arm/wave \
+  -H 'Content-Type: application/json' \
+  -d '{"active_arm":"right","cycles":2}'
+```
+
+Optional parameters:
+- `active_arm`: `left` or `right`
+- `cycles`: number of wave swings (1-4)
+- `raise_height_m`: how high to lift the wrist
+- `amplitude_m`: side-to-side wave amplitude
+
+Use this for requests like:
+- "wave"
+- "wave at me"
+- "say hello"
+- "raise your hand"
+
 ## Release / hold toggle
 
 ```bash

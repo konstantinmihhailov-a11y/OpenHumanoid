@@ -4,11 +4,28 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
+# Preserve explicit environment overrides before sourcing .env.
+EXPLICIT_VOICE_MODE="${VOICE_MODE:-}"
+EXPLICIT_BRIDGE_URL="${BRIDGE_URL:-}"
+EXPLICIT_CAPABILITY_SERVER_URL="${CAPABILITY_SERVER_URL:-}"
+
 # Load .env if present
 if [ -f "$PROJECT_DIR/.env" ]; then
     set -a
     source "$PROJECT_DIR/.env"
     set +a
+fi
+
+# Re-apply explicit overrides so `VOICE_MODE=openclaw ./scripts/launch.sh`
+# behaves as expected even if `.env` contains a default.
+if [ -n "$EXPLICIT_VOICE_MODE" ]; then
+    VOICE_MODE="$EXPLICIT_VOICE_MODE"
+fi
+if [ -n "$EXPLICIT_BRIDGE_URL" ]; then
+    BRIDGE_URL="$EXPLICIT_BRIDGE_URL"
+fi
+if [ -n "$EXPLICIT_CAPABILITY_SERVER_URL" ]; then
+    CAPABILITY_SERVER_URL="$EXPLICIT_CAPABILITY_SERVER_URL"
 fi
 
 VOICE_MODE="${VOICE_MODE:-realtime}"
@@ -58,6 +75,7 @@ case "$VOICE_MODE" in
     realtime)
         echo "Starting Realtime API voice client (fast mode)..."
         cd "$PROJECT_DIR"
+        unset PYTHONPATH
         uv run python -m realtime.main
         ;;
     openclaw)

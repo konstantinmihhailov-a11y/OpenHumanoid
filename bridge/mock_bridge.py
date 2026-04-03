@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 last_cmd = {"vx": 0.0, "vy": 0.0, "vyaw": 0.0}
 last_arm_cmd = {"ok": False, "message": "No arm command issued yet.", "mock": True}
 last_hand_cmd = {"ok": False, "message": "No hand command issued yet.", "mock": True}
+last_wave_cmd = {"ok": False, "message": "No wave executed yet.", "mock": True}
 last_pick_sequence = {"ok": False, "message": "No pick sequence executed yet.", "mock": True}
 
 
@@ -33,7 +34,7 @@ def _respond(handler: BaseHTTPRequestHandler, code: int, body: dict):
 
 class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
-        global last_cmd, last_arm_cmd, last_hand_cmd, last_pick_sequence
+        global last_cmd, last_arm_cmd, last_hand_cmd, last_wave_cmd, last_pick_sequence
         try:
             data = _read_body(self)
         except (json.JSONDecodeError, ValueError) as e:
@@ -105,6 +106,29 @@ class MockHandler(BaseHTTPRequestHandler):
             }
             print(f"[MOCK] HAND  active_arm={active_arm}  posture={posture}")
             _respond(self, 200, last_hand_cmd)
+
+        elif self.path == "/arm/wave":
+            active_arm = str(data.get("active_arm", "right")).lower()
+            cycles = int(data.get("cycles", 2))
+            last_wave_cmd = {
+                "ok": True,
+                "mock": True,
+                "active_arm": active_arm,
+                "cycles": cycles,
+                "hand_required": False,
+                "message": f"Mock bridge executed a {cycles}-cycle wave with the {active_arm} arm.",
+            }
+            last_arm_cmd = {
+                "ok": True,
+                "mock": True,
+                "active_arm": active_arm,
+                "frame": data.get("frame", "base_link"),
+                "move_time_s": float(data.get("swing_move_time_s", 0.35)),
+                "wrist_pose": [],
+                "message": "Mock bridge accepted the wave arm command.",
+            }
+            print(f"[MOCK] WAVE  active_arm={active_arm}  cycles={cycles}")
+            _respond(self, 200, last_wave_cmd)
 
         elif self.path == "/manipulation/pick_sequence":
             active_arm = str(data.get("active_arm", "right")).lower()
@@ -185,6 +209,7 @@ class MockHandler(BaseHTTPRequestHandler):
                     "last_cmd": last_cmd,
                     "last_arm_cmd": last_arm_cmd,
                     "last_hand_cmd": last_hand_cmd,
+                    "last_wave_cmd": last_wave_cmd,
                     "last_pick_sequence": last_pick_sequence,
                     "actual_cmd": [last_cmd["vx"], last_cmd["vy"], last_cmd["vyaw"]],
                     "arm_endpoint_ready": True,
@@ -208,7 +233,7 @@ def main():
     HTTPServer.allow_reuse_address = True
     server = HTTPServer(("127.0.0.1", args.port), MockHandler)
     print(f"[MOCK] Bridge server listening on http://127.0.0.1:{args.port}")
-    print("[MOCK] Endpoints: POST /move, /stop, /activate, /deactivate, /key, /arm/pose, /hand/command, /manipulation/pick_sequence  |  GET /status")
+    print("[MOCK] Endpoints: POST /move, /stop, /activate, /deactivate, /key, /arm/pose, /arm/wave, /hand/command, /manipulation/pick_sequence  |  GET /status")
 
     try:
         server.serve_forever()

@@ -34,10 +34,19 @@ _node = None
 _wbc_policy = None
 arm_controller = None
 hand_controller = None
+_state_sub = None
+_policy_status_sub = None
+_joint_safety_sub = None
+_sim_mode = False
+_sim_anchor_enabled = True
 _last_cmd = {"vx": 0.0, "vy": 0.0, "vyaw": 0.0}
 _last_arm_cmd = {"ok": False, "message": "No arm command issued yet."}
 _last_hand_cmd = {"ok": False, "message": "No hand command issued yet."}
+_last_wave_cmd = {"ok": False, "message": "No wave executed yet."}
 _last_pick_sequence = {"ok": False, "message": "No pick sequence executed yet."}
+_latest_env_state = None
+_latest_policy_status = None
+_latest_joint_safety = None
 
 
 class ArmIKController:
@@ -170,6 +179,46 @@ class ArmIKController:
             ],
             dtype=np.float64,
         )
+
+    def default_wrist_pose(self, active_arm: str) -> np.ndarray:
+        if active_arm not in {"left", "right"}:
+            raise ValueError("'active_arm' must be either 'left' or 'right'.")
+        frame = self.left_frame if active_arm == "left" else self.right_frame
+        return self._matrix_to_pose7(self.default_targets[frame]).copy()
+
+    def build_wave_poses(
+        self,
+        active_arm: str,
+        *,
+        cycles: int = 2,
+        forward_offset_m: float = 0.08,
+        lateral_offset_m: float = 0.04,
+        raise_height_m: float = 0.18,
+        amplitude_m: float = 0.10,
+    ) -> list[tuple[str, np.ndarray]]:
+        if active_arm not in {"left", "right"}:
+            raise ValueError("'active_arm' must be either 'left' or 'right'.")
+
+        side_sign = 1.0 if active_arm == "left" else -1.0
+        home_pose = self.default_wrist_pose(active_arm)
+
+        wave_center = home_pose.copy()
+        wave_center[0] += forward_offset_m
+        wave_center[1] += side_sign * lateral_offset_m
+        wave_center[2] += raise_height_m
+
+        wave_out = wave_center.copy()
+        wave_out[1] += side_sign * 0.5 * amplitude_m
+
+        wave_in = wave_center.copy()
+        wave_in[1] -= side_sign * 0.5 * amplitude_m
+
+        stages: list[tuple[str, np.ndarray]] = [("raise_hand", wave_center)]
+        for idx in range(cycles):
+            stages.append((f"wave_out_{idx + 1}", wave_out.copy()))
+            stages.append((f"wave_in_{idx + 1}", wave_in.copy()))
+        stages.append(("return_home", home_pose))
+        return stages
 
 
 class HandController:
@@ -326,10 +375,111 @@ def _execute_pick_sequence(payload: dict) -> dict:
     }
 
 
+def _execute_wave(payload: dict) -> dict:
+    global _last_arm_cmd
+
+    if arm_controller is None:
+        return {"ok": False, "error": "Arm IK controller is not ready yet."}
+
+    active_arm = str(payload.get("active_arm", "right")).lower()
+    if active_arm not in {"left", "right"}:
+        return {"ok": False, "error": "'active_arm' must be either 'left' or 'right'."}
+
+    cycles = max(1, min(int(payload.get("cycles", 2)), 4))
+    amplitude_m = float(np.clip(float(payload.get("amplitude_m", 0.10)), 0.03, 0.16))
+    raise_height_m = float(np.clip(float(payload.get("raise_height_m", 0.18)), 0.10, 0.30))
+    forward_offset_m = float(np.clip(float(payload.get("forward_offset_m", 0.08)), 0.00, 0.20))
+    lateral_offset_m = float(np.clip(float(payload.get("lateral_offset_m", 0.04)), 0.00, 0.12))
+    raise_move_time_s = float(np.clip(float(payload.get("raise_move_time_s", 0.9)), 0.2, 2.0))
+    swing_move_time_s = float(np.clip(float(payload.get("swing_move_time_s", 0.35)), 0.15, 1.0))
+    return_move_time_s = float(np.clip(float(payload.get("return_move_time_s", 0.8)), 0.2, 2.0))
+    settle_time_s = float(np.clip(float(payload.get("settle_time_s", 0.12)), 0.0, 1.0))
+    frame = payload.get("frame", "base_link")
+    base_height_command = payload.get("base_height_command")
+    navigate_cmd = payload.get("navigate_cmd", [0.0, 0.0, 0.0])
+
+    sequence = arm_controller.build_wave_poses(
+        active_arm,
+        cycles=cycles,
+        forward_offset_m=forward_offset_m,
+        lateral_offset_m=lateral_offset_m,
+        raise_height_m=raise_height_m,
+        amplitude_m=amplitude_m,
+    )
+
+    stages = []
+    for stage_name, wrist_pose in sequence:
+        if stage_name == "raise_hand":
+            move_time_s = raise_move_time_s
+        elif stage_name == "return_home":
+            move_time_s = return_move_time_s
+        else:
+            move_time_s = swing_move_time_s
+
+        request = {
+            "active_arm": active_arm,
+            "frame": frame,
+            "move_time_s": move_time_s,
+            "navigate_cmd": navigate_cmd,
+            "wrist_pose": wrist_pose.tolist(),
+        }
+        if base_height_command is not None:
+            request["base_height_command"] = float(base_height_command)
+
+        try:
+            result = arm_controller.command_pose(request)
+        except Exception as exc:
+            result = {"ok": False, "error": f"Wave stage '{stage_name}' failed: {exc}"}
+
+        stages.append(
+            {
+                "name": stage_name,
+                "ok": bool(result.get("ok")),
+                "detail": f"Moved the {active_arm} wrist through {stage_name.replace('_', ' ')}.",
+                "result": result,
+            }
+        )
+
+        if not result.get("ok"):
+            return {
+                "ok": False,
+                "active_arm": active_arm,
+                "frame": frame,
+                "stages": stages,
+                "error": result.get("error", f"Wave stage '{stage_name}' failed."),
+            }
+
+        _last_arm_cmd = result
+        _sleep_if_needed(float(result.get("move_time_s", 0.0)) + settle_time_s)
+
+    return {
+        "ok": True,
+        "active_arm": active_arm,
+        "frame": frame,
+        "cycles": cycles,
+        "hand_required": False,
+        "stages": stages,
+        "message": f"Waved with the {active_arm} arm using arm IK only.",
+    }
+
+
 def publish_key(key: str):
     msg = String()
     msg.data = key
     key_pub.publish(msg)
+
+
+def _activate_policy():
+    global _sim_anchor_enabled
+
+    publish_key("]")
+
+    # Start sim runs with the elastic band enabled for startup stability, then
+    # release it on first activation so the robot can translate freely.
+    if _sim_mode and _sim_anchor_enabled:
+        time.sleep(0.2)
+        publish_key("9")
+        _sim_anchor_enabled = False
 
 
 def _set_velocity(vx: float, vy: float, vyaw: float):
@@ -340,6 +490,87 @@ def _set_velocity(vx: float, vy: float, vyaw: float):
     lb.cmd[2] = vyaw
 
 
+def _poll_runtime_topics():
+    global _latest_env_state, _latest_policy_status, _latest_joint_safety
+
+    if _state_sub is not None:
+        msg = _state_sub.get_msg()
+        if msg is not None:
+            _latest_env_state = msg
+
+    if _policy_status_sub is not None:
+        msg = _policy_status_sub.get_msg()
+        if msg is not None:
+            _latest_policy_status = msg
+
+    if _joint_safety_sub is not None:
+        msg = _joint_safety_sub.get_msg()
+        if msg is not None:
+            _latest_joint_safety = msg
+
+
+def _summarize_env_state(state: dict | None) -> dict | None:
+    if state is None:
+        return None
+
+    summary = {}
+
+    floating_base_pose = state.get("floating_base_pose")
+    if floating_base_pose is not None:
+        pose = np.asarray(floating_base_pose, dtype=np.float64).reshape(-1)
+        if pose.size >= 7:
+            yaw_deg = None
+            try:
+                yaw_deg = float(
+                    np.rad2deg(R.from_quat([pose[4], pose[5], pose[6], pose[3]]).as_euler("xyz")[2])
+                )
+            except Exception:
+                yaw_deg = None
+            summary["base_pose"] = {
+                "x": float(pose[0]),
+                "y": float(pose[1]),
+                "z": float(pose[2]),
+                "yaw_deg": yaw_deg,
+            }
+
+    floating_base_vel = state.get("floating_base_vel")
+    if floating_base_vel is not None:
+        vel = np.asarray(floating_base_vel, dtype=np.float64).reshape(-1)
+        if vel.size >= 6:
+            summary["base_velocity"] = {
+                "vx": float(vel[0]),
+                "vy": float(vel[1]),
+                "vz": float(vel[2]),
+                "yaw_rate": float(vel[5]),
+            }
+
+    navigate_command = state.get("navigate_command")
+    if navigate_command is not None:
+        summary["navigate_command"] = np.asarray(navigate_command, dtype=np.float64).reshape(-1).tolist()
+
+    base_height_command = state.get("base_height_command")
+    if base_height_command is not None:
+        arr = np.asarray(base_height_command, dtype=np.float64).reshape(-1)
+        if arr.size > 0:
+            summary["base_height_command"] = float(arr[0])
+
+    timestamps = state.get("timestamps")
+    if isinstance(timestamps, dict):
+        summary["timestamps"] = {
+            key: float(value) if isinstance(value, (int, float)) else value
+            for key, value in timestamps.items()
+        }
+
+    q = state.get("q")
+    if q is not None:
+        q_arr = np.asarray(q, dtype=np.float64).reshape(-1)
+        summary["joint_count"] = int(q_arr.size)
+        if q_arr.size >= 6:
+            summary["joint_sample"] = q_arr[:6].tolist()
+
+    return summary
+
+
 def _read_body(handler: BaseHTTPRequestHandler) -> dict:
     length = int(handler.headers.get("Content-Length", 0))
     if length == 0:
@@ -348,15 +579,22 @@ def _read_body(handler: BaseHTTPRequestHandler) -> dict:
 
 
 def _respond(handler: BaseHTTPRequestHandler, code: int, body: dict):
+    def _json_default(value):
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
+
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json")
     handler.end_headers()
-    handler.wfile.write(json.dumps(body).encode())
+    handler.wfile.write(json.dumps(body, default=_json_default).encode())
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
-        global _last_cmd, _last_arm_cmd, _last_hand_cmd, _last_pick_sequence
+        global _last_cmd, _last_arm_cmd, _last_hand_cmd, _last_wave_cmd, _last_pick_sequence
         try:
             data = _read_body(self)
         except (json.JSONDecodeError, ValueError) as e:
@@ -379,9 +617,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
             _respond(self, 200, {"ok": True, "stopped": True})
 
         elif self.path == "/activate":
-            publish_key("]")
-            print("[BRIDGE] ACTIVATE -> key=']'")
-            _respond(self, 200, {"ok": True, "activated": True})
+            _activate_policy()
+            print("[BRIDGE] ACTIVATE -> key=']' and release sim anchor if needed")
+            _respond(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "activated": True,
+                    "sim_anchor_enabled": _sim_anchor_enabled if _sim_mode else None,
+                },
+            )
 
         elif self.path == "/deactivate":
             publish_key("o")
@@ -429,6 +675,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
             print(f"[BRIDGE] HAND active_arm={result['active_arm']} posture={result['posture']}")
             _respond(self, 200, result)
 
+        elif self.path == "/arm/wave":
+            result = _execute_wave(data)
+            if result.get("ok"):
+                _last_wave_cmd = result
+                print(
+                    f"[BRIDGE] WAVE active_arm={result['active_arm']} cycles={result['cycles']}"
+                )
+                _respond(self, 200, result)
+            else:
+                _last_wave_cmd = result
+                _respond(self, 400 if "error" in result else 500, result)
+
         elif self.path == "/manipulation/pick_sequence":
             result = _execute_pick_sequence(data)
             if result.get("ok"):
@@ -444,6 +702,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/status":
+            _poll_runtime_topics()
             actual_cmd = None
             if _wbc_policy is not None:
                 try:
@@ -460,10 +719,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "actual_cmd": actual_cmd,
                     "last_arm_cmd": _last_arm_cmd,
                     "last_hand_cmd": _last_hand_cmd,
+                    "last_wave_cmd": _last_wave_cmd,
                     "last_pick_sequence": _last_pick_sequence,
                     "arm_endpoint_ready": arm_controller is not None,
                     "hand_endpoint_ready": hand_controller is not None,
                     "policy_connected": _wbc_policy is not None,
+                    "policy_status": _latest_policy_status,
+                    "joint_safety_status": _latest_joint_safety,
+                    "sim_state_received": _latest_env_state is not None,
+                    "sim_state": _summarize_env_state(_latest_env_state),
+                    "sim_anchor_enabled": _sim_anchor_enabled if _sim_mode else None,
                 },
             )
         else:
@@ -501,7 +766,7 @@ def main():
         print("[BRIDGE] Auto-adding --keyboard-dispatcher-type ros", flush=True)
 
     rclpy.init()
-    global _node, key_pub, arm_controller, hand_controller
+    global _node, key_pub, arm_controller, hand_controller, _sim_mode, _sim_anchor_enabled
     _node = rclpy.create_node("bridge_server")
     key_pub = _node.create_publisher(String, KEYBOARD_INPUT_TOPIC, 10)
     spin_thread = threading.Thread(target=rclpy.spin, args=(_node,), daemon=True)
@@ -529,10 +794,24 @@ def main():
     _policy_factory.get_wbc_policy = _intercepted_get_wbc_policy
 
     import tyro
+    from decoupled_wbc.control.main.constants import (
+        JOINT_SAFETY_STATUS_TOPIC,
+        LOWER_BODY_POLICY_STATUS_TOPIC,
+        STATE_TOPIC_NAME,
+    )
     from decoupled_wbc.control.main.teleop.configs.configs import ControlLoopConfig
     from decoupled_wbc.control.main.teleop.run_g1_control_loop import main as control_main
+    from decoupled_wbc.control.utils.ros_utils import ROSMsgSubscriber
 
     config = tyro.cli(ControlLoopConfig)
+    _sim_mode = config.env_type == "sim"
+    _sim_anchor_enabled = _sim_mode
+
+    global _state_sub, _policy_status_sub, _joint_safety_sub
+    _state_sub = ROSMsgSubscriber(STATE_TOPIC_NAME)
+    _policy_status_sub = ROSMsgSubscriber(LOWER_BODY_POLICY_STATUS_TOPIC)
+    _joint_safety_sub = ROSMsgSubscriber(JOINT_SAFETY_STATUS_TOPIC)
+    print("[BRIDGE] Runtime state subscribers ready", flush=True)
 
     try:
         arm_controller = ArmIKController(config)

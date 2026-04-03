@@ -21,6 +21,17 @@
       "ask": "off"
     }
   },
+  "session": {
+    "resetTriggers": [
+      "reset session",
+      "hard reset",
+      "new chat"
+    ],
+    "reset": {
+      "mode": "idle",
+      "idleMinutes": 60
+    }
+  },
   "channels": {
     "whatsapp": {
       "dmPolicy": "pairing",
