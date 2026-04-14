@@ -18,8 +18,15 @@ PERCEPTION_DETECTIONS_PATH="${PERCEPTION_DETECTIONS_PATH:-}"
 DETECTOR_BACKEND="${DETECTOR_BACKEND:-}"
 DETECTOR_URL="${DETECTOR_URL:-}"
 
+if [[ "$PERCEPTION_BACKEND" == "sim" && ( -z "${NAV_CAMERA_NAME:-}" || "$NAV_CAMERA_NAME" == "zed-mini" ) ]]; then
+    export NAV_CAMERA_NAME="table_view"
+fi
+
 USE_REAL_BACKEND=0
-if [[ "$CAPABILITY_REAL_BACKEND" == "1" || "$CAPABILITY_REAL_BACKEND" == "true" || "$CAPABILITY_REAL_BACKEND" == "yes" ]]; then
+if [[ "$PERCEPTION_BACKEND" == "sim" ]]; then
+    USE_REAL_BACKEND=1
+    echo "Starting capability stack in sim-backed perception mode on http://${CAPABILITY_SERVER_HOST}:${CAPABILITY_SERVER_PORT}"
+elif [[ "$CAPABILITY_REAL_BACKEND" == "1" || "$CAPABILITY_REAL_BACKEND" == "true" || "$CAPABILITY_REAL_BACKEND" == "yes" ]]; then
     USE_REAL_BACKEND=1
     echo "Starting capability stack in real-backend mode on http://${CAPABILITY_SERVER_HOST}:${CAPABILITY_SERVER_PORT}"
 else

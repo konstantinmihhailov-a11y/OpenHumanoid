@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -7,10 +8,13 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib import error as urllib_error
+from urllib import parse as urllib_parse
+from urllib import request as urllib_request
 
 import numpy as np
 
-from .models import PerceivedObject, Pose2D, Pose3D, SceneObservation, utc_now_iso
+from .models import Landmark, PerceivedObject, Pose2D, Pose3D, SceneObservation, utc_now_iso
 from .detectors import build_detector_backend
 
 
@@ -28,6 +32,9 @@ class DetectionCandidate:
 class BasePerceptionBackend:
     def describe(self) -> dict[str, Any]:
         raise NotImplementedError
+
+    def landmarks(self) -> list[Landmark]:
+        return []
 
     def raw_capture(self) -> bytes:
         """Capture a single frame and return it as PNG bytes."""
@@ -83,6 +90,232 @@ class MockPerceptionBackend(BasePerceptionBackend):
             summary=_scene_summary(objects),
             updated_at=utc_now_iso(),
         )
+
+
+class SimPerceptionBackend(BasePerceptionBackend):
+    def __init__(
+        self,
+        *,
+        camera_name: str,
+        map_frame: str,
+        base_frame: str,
+        bridge_url: str,
+    ):
+        self.camera_name = camera_name
+        self.map_frame = map_frame
+        self.base_frame = base_frame
+        self.bridge_url = bridge_url.rstrip("/")
+        self.capture_timeout_s = float(os.environ.get("SIM_CAPTURE_TIMEOUT_S", "2.0"))
+        self.scene_timeout_s = float(os.environ.get("SIM_SCENE_TIMEOUT_S", "2.0"))
+        self.apple_min_pixels = max(40, int(os.environ.get("SIM_APPLE_MIN_PIXELS", "120")))
+        self.table_min_pixels = max(300, int(os.environ.get("SIM_TABLE_MIN_PIXELS", "1800")))
+        self._last_runtime_error: str | None = None
+        self._last_scene: dict[str, Any] | None = None
+        self._last_camera_name: str | None = None
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "name": "sim",
+            "ready": self._last_runtime_error is None,
+            "camera_name": self.camera_name,
+            "bridge_url": self.bridge_url,
+            "last_camera_name": self._last_camera_name,
+            "last_runtime_error": self._last_runtime_error,
+        }
+
+    def landmarks(self) -> list[Landmark]:
+        scene = self._fetch_scene()
+        landmarks = []
+        for item in scene.get("landmarks", []):
+            pose = item.get("pose")
+            if not pose:
+                continue
+            landmarks.append(
+                Landmark(
+                    name=item["name"],
+                    category=item.get("category", "waypoint"),
+                    pose=Pose2D(
+                        x=float(pose["x"]),
+                        y=float(pose["y"]),
+                        yaw=float(pose["yaw"]),
+                        frame=pose.get("frame", self.map_frame),
+                    ),
+                    notes=item.get("notes", ""),
+                )
+            )
+        return landmarks
+
+    def raw_capture(self) -> bytes:
+        camera_name = self.camera_name
+        self._last_camera_name = camera_name
+        return self._fetch_bytes(
+            "/sim/raw-capture",
+            params={"camera_name": camera_name, "timeout_s": f"{self.capture_timeout_s:.2f}"},
+            timeout_s=self.capture_timeout_s + 0.5,
+        )
+
+    def observe_scene(
+        self,
+        payload: dict[str, Any],
+        *,
+        localization: Pose2D | None,
+        map_frame: str,
+        base_frame: str,
+    ) -> SceneObservation:
+        camera_name = payload.get("camera_name", self.camera_name)
+        self._last_camera_name = camera_name
+
+        scene = self._fetch_scene()
+        image_rgb = _decode_png_bytes(
+            self._fetch_bytes(
+                "/sim/raw-capture",
+                params={"camera_name": camera_name, "timeout_s": f"{self.capture_timeout_s:.2f}"},
+                timeout_s=self.capture_timeout_s + 0.5,
+            )
+        )
+
+        table_mask = _table_color_mask(image_rgb)
+        apple_mask = _apple_color_mask(image_rgb)
+        table_detection = _mask_bbox(table_mask) if int(np.count_nonzero(table_mask)) >= self.table_min_pixels else None
+        apple_detection = _mask_bbox(apple_mask) if int(np.count_nonzero(apple_mask)) >= self.apple_min_pixels else None
+
+        objects_by_id = {item["object_id"]: item for item in scene.get("objects", [])}
+        wrist_poses = scene.get("wrist_poses", {})
+        objects: list[PerceivedObject] = []
+
+        table_state = objects_by_id.get("table-main")
+        if table_state is not None:
+            pose = _bridge_pose_to_pose3d(
+                table_state["pose_map"] if localization else table_state.get("pose_base", table_state["pose_map"])
+            )
+            objects.append(
+                PerceivedObject(
+                    object_id=table_state["object_id"],
+                    label="table",
+                    color=table_state.get("color"),
+                    confidence=0.99 if table_detection is not None else 0.82,
+                    pose=pose,
+                    support_surface=None,
+                )
+            )
+
+        apple_state = objects_by_id.get("apple-green-01")
+        if apple_state is not None:
+            support_surface = self._resolve_apple_support_surface(
+                apple_state=apple_state,
+                table_state=table_state,
+                wrist_poses=wrist_poses,
+            )
+            apple_visible = apple_detection is not None
+            apple_in_hand = support_surface == "gripper"
+            if apple_visible or apple_in_hand:
+                pose = _bridge_pose_to_pose3d(
+                    apple_state["pose_map"] if localization else apple_state.get("pose_base", apple_state["pose_map"])
+                )
+                objects.append(
+                    PerceivedObject(
+                        object_id=apple_state["object_id"],
+                        label="apple",
+                        color=apple_state.get("color", "green"),
+                        confidence=0.97 if apple_visible else 0.86,
+                        pose=pose,
+                        support_surface=support_surface,
+                    )
+                )
+
+        requested_label = payload.get("label")
+        requested_color = payload.get("color")
+        filtered = [
+            item
+            for item in objects
+            if (not requested_label or item.label == requested_label)
+            and (not requested_color or item.color == requested_color)
+        ]
+        frame_id = map_frame if localization else base_frame
+        return SceneObservation(
+            camera_name=camera_name,
+            frame_id=frame_id,
+            objects=filtered,
+            summary=_scene_summary(filtered),
+            updated_at=utc_now_iso(),
+        )
+
+    def _resolve_apple_support_surface(
+        self,
+        *,
+        apple_state: dict[str, Any],
+        table_state: dict[str, Any] | None,
+        wrist_poses: dict[str, dict[str, Any]],
+    ) -> str | None:
+        apple_pose_base = apple_state.get("pose_base") or apple_state.get("pose_map")
+        if apple_pose_base:
+            for arm in ("left", "right"):
+                wrist_pose = wrist_poses.get(arm)
+                if wrist_pose and _pose_distance(apple_pose_base, wrist_pose) <= 0.16:
+                    return "gripper"
+
+        if table_state is None:
+            return None
+        table_pose = table_state.get("pose_map")
+        apple_pose = apple_state.get("pose_map")
+        if not table_pose or not apple_pose:
+            return None
+
+        extents = table_state.get("surface_half_extents") or [0.52, 0.62, 0.05]
+        table_surface_height = float(table_state.get("surface_height_m", table_pose["z"]))
+        apple_radius = float(apple_state.get("radius_m", 0.04))
+        on_surface = (
+            abs(float(apple_pose["z"]) - (table_surface_height + apple_radius)) <= 0.07
+            and abs(float(apple_pose["x"]) - float(table_pose["x"])) <= float(extents[0]) + 0.02
+            and abs(float(apple_pose["y"]) - float(table_pose["y"])) <= float(extents[1]) + 0.02
+        )
+        return "table" if on_surface else None
+
+    def _fetch_scene(self) -> dict[str, Any]:
+        payload = self._fetch_json("/sim/scene", timeout_s=self.scene_timeout_s)
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error", "Bridge did not return a sim scene."))
+        scene = payload.get("scene")
+        if not isinstance(scene, dict):
+            raise RuntimeError("Bridge sim scene payload is malformed.")
+        self._last_scene = scene
+        return scene
+
+    def _fetch_json(self, endpoint: str, *, timeout_s: float) -> dict[str, Any]:
+        try:
+            with urllib_request.urlopen(f"{self.bridge_url}{endpoint}", timeout=timeout_s) as response:
+                payload = json.loads(response.read().decode())
+        except urllib_error.HTTPError as exc:
+            body = exc.read().decode() if exc.fp is not None else ""
+            self._last_runtime_error = body or str(exc)
+            raise RuntimeError(self._last_runtime_error) from exc
+        except urllib_error.URLError as exc:
+            self._last_runtime_error = f"Failed to reach sim bridge: {exc.reason}"
+            raise RuntimeError(self._last_runtime_error) from exc
+        self._last_runtime_error = None
+        return payload
+
+    def _fetch_bytes(
+        self,
+        endpoint: str,
+        *,
+        params: dict[str, str],
+        timeout_s: float,
+    ) -> bytes:
+        query = urllib_parse.urlencode(params)
+        url = f"{self.bridge_url}{endpoint}?{query}"
+        request = urllib_request.Request(url, method="GET")
+        try:
+            with urllib_request.urlopen(request, timeout=timeout_s) as response:
+                self._last_runtime_error = None
+                return response.read()
+        except urllib_error.HTTPError as exc:
+            body = exc.read().decode() if exc.fp is not None else ""
+            self._last_runtime_error = body or str(exc)
+            raise RuntimeError(self._last_runtime_error) from exc
+        except urllib_error.URLError as exc:
+            self._last_runtime_error = f"Failed to fetch sim image: {exc.reason}"
+            raise RuntimeError(self._last_runtime_error) from exc
 
 
 class ZedStereoPerceptionBackend(BasePerceptionBackend):
@@ -630,6 +863,7 @@ def build_perception_backend(
     camera_name: str,
     map_frame: str,
     base_frame: str,
+    bridge_url: str,
     detections_path: str | None,
     default_objects: list[PerceivedObject],
     detector_backend_name: str | None = None,
@@ -640,8 +874,17 @@ def build_perception_backend(
     resolved = (backend_name or ("mock" if mock_mode else "zed")).strip().lower()
     if resolved == "mock":
         return MockPerceptionBackend(camera_name=camera_name, map_frame=map_frame, objects=default_objects)
+    if resolved == "sim":
+        return SimPerceptionBackend(
+            camera_name=camera_name,
+            map_frame=map_frame,
+            base_frame=base_frame,
+            bridge_url=bridge_url,
+        )
     if resolved != "zed":
-        raise ValueError(f"Unsupported perception backend '{backend_name}'. Expected 'mock' or 'zed'.")
+        raise ValueError(
+            f"Unsupported perception backend '{backend_name}'. Expected 'mock', 'sim', or 'zed'."
+        )
     return ZedStereoPerceptionBackend(
         camera_name=camera_name,
         map_frame=map_frame,
@@ -652,6 +895,57 @@ def build_perception_backend(
         detector_timeout_s=detector_timeout_s,
         detector_model=detector_model,
     )
+
+
+def _bridge_pose_to_pose3d(data: dict[str, Any]) -> Pose3D:
+    return Pose3D(
+        x=float(data["x"]),
+        y=float(data["y"]),
+        z=float(data["z"]),
+        roll=float(data.get("roll", 0.0)),
+        pitch=float(data.get("pitch", 0.0)),
+        yaw=float(data.get("yaw", 0.0)),
+        frame=data.get("frame", "map"),
+    )
+
+
+def _pose_distance(a: dict[str, Any], b: dict[str, Any]) -> float:
+    return math.sqrt(
+        (float(a["x"]) - float(b["x"])) ** 2
+        + (float(a["y"]) - float(b["y"])) ** 2
+        + (float(a["z"]) - float(b["z"])) ** 2
+    )
+
+
+def _decode_png_bytes(data: bytes) -> np.ndarray:
+    try:
+        from PIL import Image as _PILImage
+    except ImportError as exc:
+        raise RuntimeError("Pillow is required for sim image decoding. Install with 'uv sync'.") from exc
+
+    image = _PILImage.open(io.BytesIO(data)).convert("RGB")
+    return np.asarray(image, dtype=np.uint8)
+
+
+def _apple_color_mask(image_rgb: np.ndarray) -> np.ndarray:
+    red = image_rgb[..., 0].astype(np.int16)
+    green = image_rgb[..., 1].astype(np.int16)
+    blue = image_rgb[..., 2].astype(np.int16)
+    return (green > 80) & (green > red + 25) & (green > blue + 10)
+
+
+def _table_color_mask(image_rgb: np.ndarray) -> np.ndarray:
+    red = image_rgb[..., 0].astype(np.int16)
+    green = image_rgb[..., 1].astype(np.int16)
+    blue = image_rgb[..., 2].astype(np.int16)
+    return (red > 70) & (green > 40) & (blue > 20) & (red > green + 5) & (green > blue)
+
+
+def _mask_bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    return _sanitize_bbox(int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
 
 
 def _normalize_bbox(item: dict[str, Any]) -> tuple[int, int, int, int] | None:

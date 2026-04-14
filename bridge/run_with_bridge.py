@@ -16,11 +16,15 @@ Example:
 """
 
 import argparse
+import base64
+import io
 import json
+import os
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import rclpy
@@ -39,6 +43,10 @@ _policy_status_sub = None
 _joint_safety_sub = None
 _sim_mode = False
 _sim_anchor_enabled = True
+_sim_anchor_release_mode = os.environ.get("SIM_ANCHOR_RELEASE_MODE", "activate").strip().lower()
+_sim_anchor_release_delay_s = float(os.environ.get("SIM_ANCHOR_RELEASE_DELAY_S", "1.0"))
+_sim_anchor_release_timer = None
+_sim_anchor_release_lock = threading.Lock()
 _last_cmd = {"vx": 0.0, "vy": 0.0, "vyaw": 0.0}
 _last_arm_cmd = {"ok": False, "message": "No arm command issued yet."}
 _last_hand_cmd = {"ok": False, "message": "No hand command issued yet."}
@@ -47,6 +55,83 @@ _last_pick_sequence = {"ok": False, "message": "No pick sequence executed yet."}
 _latest_env_state = None
 _latest_policy_status = None
 _latest_joint_safety = None
+_sim_camera_client = None
+_sim_camera_lock = threading.Lock()
+
+
+class SimCameraClient:
+    def __init__(self, host: str, port: int):
+        try:
+            import msgpack
+            import zmq
+        except ImportError as exc:
+            raise RuntimeError(
+                "Sim camera streaming requires 'msgpack' and 'pyzmq' in the bridge environment."
+            ) from exc
+
+        self._msgpack = msgpack
+        self._zmq = zmq
+        self.host = host
+        self.port = port
+        self.context = zmq.Context.instance()
+        self.socket = self.context.socket(zmq.SUB)
+        self.socket.setsockopt_string(zmq.SUBSCRIBE, "")
+        self.socket.setsockopt(zmq.CONFLATE, 1)
+        self.socket.setsockopt(zmq.RCVHWM, 3)
+        self.socket.connect(f"tcp://{host}:{port}")
+        self.poller = zmq.Poller()
+        self.poller.register(self.socket, zmq.POLLIN)
+        self.last_message = None
+        self.lock = threading.Lock()
+
+    def read_message(self, timeout_s: float = 1.5) -> dict:
+        with self.lock:
+            deadline = time.monotonic() + timeout_s
+            while True:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                if remaining_ms == 0 and self.last_message is not None:
+                    return self.last_message
+                events = dict(self.poller.poll(remaining_ms))
+                if self.socket in events:
+                    packed = self.socket.recv()
+                    self.last_message = self._msgpack.unpackb(packed, raw=False)
+                    return self.last_message
+                if self.last_message is not None:
+                    return self.last_message
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for sim camera data from tcp://{self.host}:{self.port}"
+                    )
+
+    def capture_png(self, camera_name: str, timeout_s: float = 1.5) -> tuple[str, bytes]:
+        message = self.read_message(timeout_s=timeout_s)
+        images = message.get("images", {})
+        if not images:
+            raise RuntimeError("Sim camera stream is connected but no images have been published yet.")
+
+        selected_camera = camera_name
+        encoded_image = images.get(camera_name)
+        if encoded_image is None:
+            selected_camera, encoded_image = next(iter(images.items()))
+
+        try:
+            import cv2
+        except ImportError as exc:
+            raise RuntimeError("OpenCV is required to decode the sim camera stream.") from exc
+
+        try:
+            from PIL import Image
+        except ImportError as exc:
+            raise RuntimeError("Pillow is required to encode PNG camera snapshots.") from exc
+
+        jpg_bytes = base64.b64decode(encoded_image)
+        decoded = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if decoded is None:
+            raise RuntimeError(f"Failed to decode the published sim image for camera '{selected_camera}'.")
+
+        png_buffer = io.BytesIO()
+        Image.fromarray(decoded).save(png_buffer, format="PNG")
+        return selected_camera, png_buffer.getvalue()
 
 
 class ArmIKController:
@@ -102,17 +187,17 @@ class ArmIKController:
         t_now = time.monotonic()
         move_time_s = float(payload.get("move_time_s", 1.5))
         target_time = float(payload.get("target_time", t_now + move_time_s))
-        base_height_command = float(payload.get("base_height_command", self.default_base_height))
-        navigate_cmd = np.asarray(payload.get("navigate_cmd", self.default_nav_cmd), dtype=np.float64)
 
         goal = {
             "target_upper_body_pose": target_upper_body_pose,
             "wrist_pose": resolved_pose,
-            "base_height_command": base_height_command,
-            "navigate_cmd": navigate_cmd,
             "target_time": target_time,
             "timestamp": t_now,
         }
+        if "base_height_command" in payload and payload.get("base_height_command") is not None:
+            goal["base_height_command"] = float(payload["base_height_command"])
+        if "navigate_cmd" in payload and payload.get("navigate_cmd") is not None:
+            goal["navigate_cmd"] = np.asarray(payload["navigate_cmd"], dtype=np.float64)
         self.control_publisher.publish(goal)
         self.last_targets = {name: pose.copy() for name, pose in body_data.items()}
 
@@ -303,7 +388,7 @@ def _execute_pick_sequence(payload: dict) -> dict:
     stages = []
     frame = payload.get("frame", "base_link")
     base_height_command = payload.get("base_height_command")
-    navigate_cmd = payload.get("navigate_cmd", [0.0, 0.0, 0.0])
+    navigate_cmd = payload.get("navigate_cmd")
     settle_time_s = float(payload.get("settle_time_s", 0.35))
     grip_settle_s = float(payload.get("grip_settle_s", 0.5))
     gripper_width = float(payload.get("gripper_width", 0.08))
@@ -320,11 +405,12 @@ def _execute_pick_sequence(payload: dict) -> dict:
             "active_arm": active_arm,
             "frame": frame,
             "move_time_s": float(payload.get(move_time_key, default_move_time)),
-            "navigate_cmd": navigate_cmd,
             "wrist_pose": wrist_pose,
         }
         if base_height_command is not None:
             request["base_height_command"] = float(base_height_command)
+        if navigate_cmd is not None:
+            request["navigate_cmd"] = navigate_cmd
         try:
             result = arm_controller.command_pose(request)
         except Exception as exc:
@@ -396,7 +482,7 @@ def _execute_wave(payload: dict) -> dict:
     settle_time_s = float(np.clip(float(payload.get("settle_time_s", 0.12)), 0.0, 1.0))
     frame = payload.get("frame", "base_link")
     base_height_command = payload.get("base_height_command")
-    navigate_cmd = payload.get("navigate_cmd", [0.0, 0.0, 0.0])
+    navigate_cmd = payload.get("navigate_cmd")
 
     sequence = arm_controller.build_wave_poses(
         active_arm,
@@ -420,11 +506,12 @@ def _execute_wave(payload: dict) -> dict:
             "active_arm": active_arm,
             "frame": frame,
             "move_time_s": move_time_s,
-            "navigate_cmd": navigate_cmd,
             "wrist_pose": wrist_pose.tolist(),
         }
         if base_height_command is not None:
             request["base_height_command"] = float(base_height_command)
+        if navigate_cmd is not None:
+            request["navigate_cmd"] = navigate_cmd
 
         try:
             result = arm_controller.command_pose(request)
@@ -469,21 +556,80 @@ def publish_key(key: str):
     key_pub.publish(msg)
 
 
-def _activate_policy():
+def _cancel_sim_anchor_release() -> bool:
+    global _sim_anchor_release_timer
+
+    with _sim_anchor_release_lock:
+        if _sim_anchor_release_timer is None:
+            return False
+        _sim_anchor_release_timer.cancel()
+        _sim_anchor_release_timer = None
+    return True
+
+
+def _release_sim_anchor(*, reason: str, settle_s: float = 0.0) -> bool:
     global _sim_anchor_enabled
 
+    if not _sim_mode or not _sim_anchor_enabled:
+        return False
+
+    publish_key("9")
+    _sim_anchor_enabled = False
+    print(f"[BRIDGE] Released sim anchor ({reason})")
+    if settle_s > 0.0:
+        time.sleep(settle_s)
+    return True
+
+
+def _schedule_sim_anchor_release(*, delay_s: float, reason: str) -> bool:
+    global _sim_anchor_release_timer
+
+    if not _sim_mode or not _sim_anchor_enabled:
+        return False
+
+    def _release_from_timer():
+        global _sim_anchor_release_timer
+        try:
+            _release_sim_anchor(reason=reason)
+        finally:
+            with _sim_anchor_release_lock:
+                _sim_anchor_release_timer = None
+
+    with _sim_anchor_release_lock:
+        if _sim_anchor_release_timer is not None:
+            _sim_anchor_release_timer.cancel()
+        timer = threading.Timer(max(0.0, delay_s), _release_from_timer)
+        timer.daemon = True
+        _sim_anchor_release_timer = timer
+        timer.start()
+
+    print(f"[BRIDGE] Scheduled sim anchor release in {delay_s:.2f}s ({reason})")
+    return True
+
+
+def _activate_policy():
     publish_key("]")
 
-    # Start sim runs with the elastic band enabled for startup stability, then
-    # release it on first activation so the robot can translate freely.
-    if _sim_mode and _sim_anchor_enabled:
-        time.sleep(0.2)
-        publish_key("9")
-        _sim_anchor_enabled = False
+    if not (_sim_mode and _sim_anchor_enabled):
+        return
+
+    if _sim_anchor_release_mode == "activate":
+        _schedule_sim_anchor_release(
+            delay_s=_sim_anchor_release_delay_s,
+            reason="activation delay elapsed",
+        )
 
 
 def _set_velocity(vx: float, vy: float, vyaw: float):
     """Set locomotion velocity directly on the WBC policy (no quantization)."""
+    if (
+        _sim_mode
+        and _sim_anchor_enabled
+        and _sim_anchor_release_mode == "move"
+        and (abs(vx) > 1e-3 or abs(vy) > 1e-3 or abs(vyaw) > 1e-3)
+    ):
+        _release_sim_anchor(reason="first locomotion command", settle_s=0.1)
+
     lb = _wbc_policy.lower_body_policy
     lb.cmd[0] = vx
     lb.cmd[1] = vy
@@ -507,6 +653,516 @@ def _poll_runtime_topics():
         msg = _joint_safety_sub.get_msg()
         if msg is not None:
             _latest_joint_safety = msg
+
+
+def _get_sim_camera_client() -> SimCameraClient:
+    global _sim_camera_client
+
+    with _sim_camera_lock:
+        if _sim_camera_client is None:
+            host = os.environ.get("SIM_CAMERA_HOST", "127.0.0.1")
+            port = int(os.environ.get("SIM_CAMERA_PORT", "5555"))
+            _sim_camera_client = SimCameraClient(host=host, port=port)
+        return _sim_camera_client
+
+
+def _pose7_to_dict(pose7: np.ndarray, *, frame: str) -> dict:
+    quat_xyzw = np.asarray([pose7[4], pose7[5], pose7[6], pose7[3]], dtype=np.float64)
+    rotation = R.from_quat(quat_xyzw)
+    roll, pitch, yaw = rotation.as_euler("xyz")
+    return {
+        "x": float(pose7[0]),
+        "y": float(pose7[1]),
+        "z": float(pose7[2]),
+        "roll": float(roll),
+        "pitch": float(pitch),
+        "yaw": float(yaw),
+        "frame": frame,
+    }
+
+
+def _pose2d_to_dict(values: np.ndarray, *, frame: str) -> dict:
+    return {
+        "x": float(values[0]),
+        "y": float(values[1]),
+        "yaw": float(values[2]),
+        "frame": frame,
+    }
+
+
+def _pose7_relative_to_base(pose7_world: np.ndarray, base_pose7_world: np.ndarray) -> np.ndarray:
+    obj_pos = np.asarray(pose7_world[:3], dtype=np.float64)
+    obj_rot = R.from_quat([pose7_world[4], pose7_world[5], pose7_world[6], pose7_world[3]])
+
+    base_pos = np.asarray(base_pose7_world[:3], dtype=np.float64)
+    base_rot = R.from_quat(
+        [base_pose7_world[4], base_pose7_world[5], base_pose7_world[6], base_pose7_world[3]]
+    )
+
+    rel_pos = base_rot.inv().apply(obj_pos - base_pos)
+    rel_rot = base_rot.inv() * obj_rot
+    quat_xyzw = rel_rot.as_quat()
+    return np.asarray(
+        [rel_pos[0], rel_pos[1], rel_pos[2], quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]],
+        dtype=np.float64,
+    )
+
+
+def _format_sim_scene(state: dict | None) -> dict | None:
+    if not state:
+        return None
+
+    raw_scene = state.get("sim_scene")
+    if not isinstance(raw_scene, dict):
+        return None
+
+    base_pose = state.get("floating_base_pose")
+    base_pose7 = None
+    if base_pose is not None:
+        base_pose7 = np.asarray(base_pose, dtype=np.float64).reshape(-1)
+        if base_pose7.size < 7:
+            base_pose7 = None
+
+    wrist_poses = {}
+    raw_wrist_pose = state.get("wrist_pose")
+    if raw_wrist_pose is not None:
+        wrist_pose7 = np.asarray(raw_wrist_pose, dtype=np.float64).reshape(-1)
+        if wrist_pose7.size >= 14:
+            wrist_poses["left"] = _pose7_to_dict(wrist_pose7[:7], frame="base_link")
+            wrist_poses["right"] = _pose7_to_dict(wrist_pose7[7:14], frame="base_link")
+
+    formatted = {
+        "workspace_name": raw_scene.get("workspace_name"),
+        "workspace_type": raw_scene.get("workspace_type"),
+        "base_pose": _pose7_to_dict(base_pose7, frame="map") if base_pose7 is not None else None,
+        "wrist_poses": wrist_poses,
+        "objects": [],
+        "landmarks": [],
+        "cameras": {},
+    }
+
+    objects = raw_scene.get("objects", {})
+    if isinstance(objects, dict):
+        for object_id, item in objects.items():
+            pose = item.get("pose")
+            if pose is None:
+                continue
+            pose7 = np.asarray(pose, dtype=np.float64).reshape(-1)
+            if pose7.size < 7:
+                continue
+
+            formatted_item = {
+                "object_id": object_id,
+                "label": item.get("label"),
+                "color": item.get("color"),
+                "support_surface": item.get("support_surface"),
+                "pose_map": _pose7_to_dict(pose7, frame="map"),
+            }
+            if base_pose7 is not None:
+                formatted_item["pose_base"] = _pose7_to_dict(
+                    _pose7_relative_to_base(pose7, base_pose7), frame="base_link"
+                )
+            if item.get("surface_half_extents") is not None:
+                formatted_item["surface_half_extents"] = (
+                    np.asarray(item["surface_half_extents"], dtype=np.float64).reshape(-1).tolist()
+                )
+            if item.get("surface_height_m") is not None:
+                formatted_item["surface_height_m"] = float(item["surface_height_m"])
+            if item.get("radius_m") is not None:
+                formatted_item["radius_m"] = float(item["radius_m"])
+            formatted["objects"].append(formatted_item)
+
+    landmarks = raw_scene.get("landmarks", {})
+    if isinstance(landmarks, dict):
+        for name, item in landmarks.items():
+            pose = item.get("pose")
+            if pose is None:
+                continue
+            pose2d = np.asarray(pose, dtype=np.float64).reshape(-1)
+            if pose2d.size < 3:
+                continue
+            formatted["landmarks"].append(
+                {
+                    "name": name,
+                    "category": item.get("category", "waypoint"),
+                    "pose": _pose2d_to_dict(pose2d[:3], frame="map"),
+                    "notes": item.get("notes", ""),
+                }
+            )
+
+    cameras = raw_scene.get("cameras", {})
+    if isinstance(cameras, dict):
+        for name, item in cameras.items():
+            pose = item.get("pose")
+            pose_dict = None
+            if pose is not None:
+                pose7 = np.asarray(pose, dtype=np.float64).reshape(-1)
+                if pose7.size >= 7:
+                    pose_dict = _pose7_to_dict(pose7, frame="map")
+            formatted["cameras"][name] = {
+                "pose": pose_dict,
+                "width": int(item.get("width", 0)),
+                "height": int(item.get("height", 0)),
+                "fovy_deg": float(item.get("fovy_deg", 0.0)),
+            }
+
+    return formatted
+
+
+def _fallback_sim_scene(state: dict | None = None) -> dict:
+    table_half_extents = [0.52, 0.62, 0.05]
+    table_surface_height = 0.75
+    table_center_x = 2.52
+    table_center_y = 0.0
+    table_landmark_x = table_center_x - table_half_extents[0] - 0.28
+    base_pose = None
+    base_pose7 = None
+    wrist_poses = {}
+
+    if state:
+        raw_base_pose = state.get("floating_base_pose")
+        if raw_base_pose is not None:
+            base_pose7 = np.asarray(raw_base_pose, dtype=np.float64).reshape(-1)
+            if base_pose7.size >= 7:
+                base_pose = _pose7_to_dict(base_pose7[:7], frame="map")
+            else:
+                base_pose7 = None
+
+        raw_wrist_pose = state.get("wrist_pose")
+        if raw_wrist_pose is not None:
+            wrist_pose7 = np.asarray(raw_wrist_pose, dtype=np.float64).reshape(-1)
+            if wrist_pose7.size >= 14:
+                wrist_poses["left"] = _pose7_to_dict(wrist_pose7[:7], frame="base_link")
+                wrist_poses["right"] = _pose7_to_dict(wrist_pose7[7:14], frame="base_link")
+
+    if base_pose is not None:
+        base_yaw = float(base_pose["yaw"])
+        head_pose = {
+            "x": float(base_pose["x"]) + 0.06 * np.cos(base_yaw),
+            "y": float(base_pose["y"]) + 0.06 * np.sin(base_yaw),
+            "z": float(base_pose["z"]) + 0.45,
+            "roll": 0.0,
+            "pitch": -0.35,
+            "yaw": base_yaw,
+            "frame": "map",
+        }
+    else:
+        head_pose = {
+            "x": 0.06,
+            "y": 0.0,
+            "z": 1.35,
+            "roll": 0.0,
+            "pitch": -0.35,
+            "yaw": 0.0,
+            "frame": "map",
+        }
+
+    objects = [
+        {
+            "object_id": "table-main",
+            "label": "table",
+            "color": None,
+            "support_surface": None,
+            "pose_map": {
+                "x": table_center_x,
+                "y": table_center_y,
+                "z": 0.4,
+                "roll": 0.0,
+                "pitch": 0.0,
+                "yaw": 0.0,
+                "frame": "map",
+            },
+            "surface_half_extents": table_half_extents,
+            "surface_height_m": table_surface_height,
+        },
+        {
+            "object_id": "apple-green-01",
+            "label": "apple",
+            "color": "green",
+            "support_surface": "table",
+            "pose_map": {
+                "x": 2.14,
+                "y": -0.12,
+                "z": 0.79,
+                "roll": 0.0,
+                "pitch": 0.0,
+                "yaw": 0.0,
+                "frame": "map",
+            },
+            "radius_m": 0.04,
+        },
+    ]
+
+    if base_pose7 is not None:
+        for item in objects:
+            pose_map = item.get("pose_map")
+            if pose_map is None:
+                continue
+            pose7 = np.asarray(
+                [
+                    float(pose_map["x"]),
+                    float(pose_map["y"]),
+                    float(pose_map["z"]),
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                dtype=np.float64,
+            )
+            item["pose_base"] = _pose7_to_dict(_pose7_relative_to_base(pose7, base_pose7), frame="base_link")
+
+    return {
+        "workspace_name": "apple_tabletop",
+        "workspace_type": "tabletop_pick",
+        "base_pose": base_pose,
+        "wrist_poses": wrist_poses,
+        "objects": objects,
+        "landmarks": [
+            {
+                "name": "table",
+                "category": "support_surface",
+                "pose": {
+                    "x": table_landmark_x,
+                    "y": table_center_y,
+                    "yaw": 0.0,
+                    "frame": "map",
+                },
+                "notes": "Fallback tabletop approach pose while live sim scene metadata is unavailable.",
+            }
+        ],
+        "cameras": {
+            "global_view": {
+                "pose": {
+                    "x": 4.410,
+                    "y": -5.040,
+                    "z": 3.860,
+                    "roll": 0.0,
+                    "pitch": 0.0,
+                    "yaw": 0.0,
+                    "frame": "map",
+                },
+                "width": 640,
+                "height": 480,
+                "fovy_deg": 45.0,
+            },
+            "head_view": {
+                "pose": head_pose,
+                "width": 640,
+                "height": 480,
+                "fovy_deg": 90.0,
+            },
+            "table_view": {
+                "pose": {
+                    "x": 1.55,
+                    "y": -1.10,
+                    "z": 1.10,
+                    "roll": 0.0,
+                    "pitch": 0.0,
+                    "yaw": 0.0,
+                    "frame": "map",
+                },
+                "width": 640,
+                "height": 480,
+                "fovy_deg": 50.0,
+            },
+        },
+    }
+
+
+def _select_sim_camera(scene: dict, requested_camera: str) -> tuple[str, dict]:
+    cameras = scene.get("cameras", {})
+    if requested_camera in cameras:
+        return requested_camera, cameras[requested_camera]
+    if cameras:
+        selected_camera = next(iter(cameras))
+        return selected_camera, cameras[selected_camera]
+    return (
+        requested_camera,
+        {
+            "pose": {"x": 0.05, "y": -1.10, "z": 1.10, "roll": 0.0, "pitch": 0.0, "yaw": 1.1, "frame": "map"},
+            "width": 640,
+            "height": 480,
+            "fovy_deg": 50.0,
+        },
+    )
+
+
+def _project_points(
+    points_world: np.ndarray,
+    *,
+    camera_pos: np.ndarray,
+    look_at: np.ndarray,
+    width: int,
+    height: int,
+    fovy_deg: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    forward = np.asarray(look_at, dtype=np.float64) - np.asarray(camera_pos, dtype=np.float64)
+    forward_norm = np.linalg.norm(forward)
+    if forward_norm < 1e-6:
+        raise RuntimeError("Synthetic sim camera cannot project points because the camera target is degenerate.")
+    forward /= forward_norm
+
+    world_up = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+    right = np.cross(forward, world_up)
+    right_norm = np.linalg.norm(right)
+    if right_norm < 1e-6:
+        right = np.asarray([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        right /= right_norm
+    up = np.cross(right, forward)
+    up /= max(np.linalg.norm(up), 1e-6)
+
+    rel = points_world - camera_pos[None, :]
+    x_cam = rel @ right
+    y_cam = rel @ up
+    z_cam = rel @ forward
+
+    focal = 0.5 * float(height) / np.tan(np.deg2rad(fovy_deg) * 0.5)
+    safe_z = np.maximum(z_cam, 1e-6)
+    pixels = np.stack(
+        [
+            0.5 * float(width) + focal * (x_cam / safe_z),
+            0.5 * float(height) - focal * (y_cam / safe_z),
+        ],
+        axis=1,
+    )
+    return pixels, z_cam
+
+
+def _render_synthetic_sim_capture(state: dict | None, requested_camera: str) -> tuple[str, bytes]:
+    scene = _format_sim_scene(state) or _fallback_sim_scene(state)
+
+    selected_camera, camera = _select_sim_camera(scene, requested_camera)
+    width = max(1, int(camera.get("width", 640)))
+    height = max(1, int(camera.get("height", 480)))
+    fovy_deg = float(camera.get("fovy_deg", 50.0))
+
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError as exc:
+        raise RuntimeError("Pillow is required to synthesize sim camera captures.") from exc
+
+    camera_pose = camera.get("pose") or {"x": 0.05, "y": -1.10, "z": 1.10}
+    camera_pos = np.asarray(
+        [float(camera_pose["x"]), float(camera_pose["y"]), float(camera_pose["z"])], dtype=np.float64
+    )
+
+    objects = {item["object_id"]: item for item in scene.get("objects", [])}
+    table = objects.get("table-main")
+    apple = objects.get("apple-green-01")
+
+    look_at = np.asarray([0.6, 0.0, 0.78], dtype=np.float64)
+    if selected_camera == "head_view":
+        yaw = float(camera_pose.get("yaw", 0.0))
+        pitch = float(camera_pose.get("pitch", -0.35))
+        forward = np.asarray(
+            [
+                np.cos(pitch) * np.cos(yaw),
+                np.cos(pitch) * np.sin(yaw),
+                np.sin(pitch),
+            ],
+            dtype=np.float64,
+        )
+        look_at = camera_pos + 3.0 * forward
+    elif table and table.get("pose_map"):
+        look_at = np.asarray(
+            [
+                float(table["pose_map"]["x"]),
+                float(table["pose_map"]["y"]),
+                float(table.get("surface_height_m", table["pose_map"]["z"])),
+            ],
+            dtype=np.float64,
+        )
+
+    image = Image.new("RGB", (width, height), (194, 216, 235))
+    draw = ImageDraw.Draw(image, "RGBA")
+
+    floor_points = np.asarray(
+        [
+            [-1.0, -1.8, 0.0],
+            [4.4, -1.8, 0.0],
+            [4.4, 1.8, 0.0],
+            [-1.0, 1.8, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    floor_pixels, floor_depth = _project_points(
+        floor_points,
+        camera_pos=camera_pos,
+        look_at=look_at,
+        width=width,
+        height=height,
+        fovy_deg=fovy_deg,
+    )
+    if np.all(floor_depth > 0.0):
+        draw.polygon([tuple(point) for point in floor_pixels], fill=(132, 145, 122, 255))
+
+    if table and table.get("pose_map"):
+        table_pose = table["pose_map"]
+        extents = table.get("surface_half_extents") or [0.52, 0.62, 0.05]
+        surface_z = float(table.get("surface_height_m", table_pose["z"]))
+        table_corners = np.asarray(
+            [
+                [float(table_pose["x"]) - float(extents[0]), float(table_pose["y"]) - float(extents[1]), surface_z],
+                [float(table_pose["x"]) + float(extents[0]), float(table_pose["y"]) - float(extents[1]), surface_z],
+                [float(table_pose["x"]) + float(extents[0]), float(table_pose["y"]) + float(extents[1]), surface_z],
+                [float(table_pose["x"]) - float(extents[0]), float(table_pose["y"]) + float(extents[1]), surface_z],
+            ],
+            dtype=np.float64,
+        )
+        table_pixels, table_depth = _project_points(
+            table_corners,
+            camera_pos=camera_pos,
+            look_at=look_at,
+            width=width,
+            height=height,
+            fovy_deg=fovy_deg,
+        )
+        if np.all(table_depth > 0.0):
+            draw.polygon([tuple(point) for point in table_pixels], fill=(143, 104, 74, 255))
+
+    if apple and apple.get("pose_map"):
+        apple_pose = apple["pose_map"]
+        apple_center = np.asarray(
+            [[float(apple_pose["x"]), float(apple_pose["y"]), float(apple_pose["z"])]], dtype=np.float64
+        )
+        apple_pixels, apple_depth = _project_points(
+            apple_center,
+            camera_pos=camera_pos,
+            look_at=look_at,
+            width=width,
+            height=height,
+            fovy_deg=fovy_deg,
+        )
+        if apple_depth[0] > 0.0:
+            focal = 0.5 * float(height) / np.tan(np.deg2rad(fovy_deg) * 0.5)
+            radius_px = max(
+                6,
+                int(
+                    round(
+                        focal
+                        * float(apple.get("radius_m", 0.04))
+                        / max(float(apple_depth[0]), 1e-3)
+                    )
+                ),
+            )
+            center_x, center_y = apple_pixels[0]
+            draw.ellipse(
+                [
+                    center_x - radius_px,
+                    center_y - radius_px,
+                    center_x + radius_px,
+                    center_y + radius_px,
+                ],
+                fill=(61, 184, 82, 255),
+                outline=(29, 98, 42, 255),
+                width=3,
+            )
+
+    png_buffer = io.BytesIO()
+    image.save(png_buffer, format="PNG")
+    return selected_camera, png_buffer.getvalue()
 
 
 def _summarize_env_state(state: dict | None) -> dict | None:
@@ -567,6 +1223,15 @@ def _summarize_env_state(state: dict | None) -> dict | None:
         summary["joint_count"] = int(q_arr.size)
         if q_arr.size >= 6:
             summary["joint_sample"] = q_arr[:6].tolist()
+
+    sim_scene = _format_sim_scene(state)
+    if sim_scene is not None:
+        summary["sim_scene"] = {
+            "workspace_name": sim_scene.get("workspace_name"),
+            "object_ids": [item["object_id"] for item in sim_scene.get("objects", [])],
+            "camera_names": list(sim_scene.get("cameras", {}).keys()),
+            "landmark_names": [item["name"] for item in sim_scene.get("landmarks", [])],
+        }
 
     return summary
 
@@ -630,6 +1295,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             )
 
         elif self.path == "/deactivate":
+            _cancel_sim_anchor_release()
             publish_key("o")
             print("[BRIDGE] DEACTIVATE -> key='o'")
             _respond(self, 200, {"ok": True, "deactivated": True})
@@ -701,7 +1367,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             _respond(self, 404, {"error": f"Unknown endpoint: {self.path}"})
 
     def do_GET(self):
-        if self.path == "/status":
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
+        if path == "/status":
             _poll_runtime_topics()
             actual_cmd = None
             if _wbc_policy is not None:
@@ -731,8 +1401,35 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "sim_anchor_enabled": _sim_anchor_enabled if _sim_mode else None,
                 },
             )
+        elif path == "/sim/scene":
+            _poll_runtime_topics()
+            sim_scene = _format_sim_scene(_latest_env_state) or _fallback_sim_scene(_latest_env_state)
+            _respond(self, 200, {"ok": True, "scene": sim_scene})
+        elif path == "/sim/raw-capture":
+            requested_camera = query.get("camera_name", [os.environ.get("SIM_CAPTURE_CAMERA", "table_view")])[0]
+            timeout_s = float(query.get("timeout_s", ["1.5"])[0])
+            capture_source = os.environ.get("SIM_CAPTURE_SOURCE", "synthetic").strip().lower()
+            try:
+                if capture_source == "stream":
+                    selected_camera, png_bytes = _get_sim_camera_client().capture_png(
+                        requested_camera, timeout_s=timeout_s
+                    )
+                else:
+                    _poll_runtime_topics()
+                    selected_camera, png_bytes = _render_synthetic_sim_capture(
+                        _latest_env_state, requested_camera
+                    )
+            except Exception as exc:
+                _respond(self, 503, {"ok": False, "error": str(exc), "camera_name": requested_camera})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("X-Camera-Name", selected_camera)
+            self.send_header("Content-Length", str(len(png_bytes)))
+            self.end_headers()
+            self.wfile.write(png_bytes)
         else:
-            _respond(self, 404, {"error": f"Unknown endpoint: {self.path}"})
+            _respond(self, 404, {"error": f"Unknown endpoint: {path}"})
 
     def log_message(self, format, *args):
         pass
@@ -794,6 +1491,7 @@ def main():
     _policy_factory.get_wbc_policy = _intercepted_get_wbc_policy
 
     import tyro
+    from decoupled_wbc.control.envs.g1.sim.channel_init import init_channel_once
     from decoupled_wbc.control.main.constants import (
         JOINT_SAFETY_STATUS_TOPIC,
         LOWER_BODY_POLICY_STATUS_TOPIC,
@@ -804,6 +1502,7 @@ def main():
     from decoupled_wbc.control.utils.ros_utils import ROSMsgSubscriber
 
     config = tyro.cli(ControlLoopConfig)
+    init_channel_once(config.load_wbc_yaml())
     _sim_mode = config.env_type == "sim"
     _sim_anchor_enabled = _sim_mode
 

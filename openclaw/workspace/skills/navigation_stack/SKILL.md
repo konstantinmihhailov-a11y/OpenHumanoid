@@ -13,6 +13,8 @@ The navigation stack lives at `http://localhost:8787` unless `CAPABILITY_SERVER_
 - For normal runtime tasks, load the saved map and localize against it.
 - Do not rebuild the map for every task.
 - Navigation is blocked until localization is ready.
+- In the tabletop sim path, `POST /navigation/goal` now drives real locomotion through the bridge until the robot reaches the requested landmark.
+- When the user asks whether the robot is actually moving, verify with both `GET /navigation/status` and `GET /localization/status`.
 
 ## Build and persist a map
 

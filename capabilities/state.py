@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from .models import (
     to_dict,
     utc_now_iso,
 )
-from .perception import MockPerceptionBackend, build_perception_backend
+from .perception import MockPerceptionBackend, SimPerceptionBackend, build_perception_backend
 
 
 DEFAULT_LANDMARKS = [
@@ -87,18 +88,32 @@ class CapabilityState:
         detector_model: str | None = None,
     ):
         self.state_path = Path(state_path)
+        resolved_backend_name = (perception_backend_name or "").strip().lower()
+        if resolved_backend_name == "sim" and camera_name == "zed-mini":
+            camera_name = "table_view"
         self.camera_name = camera_name
         self.lidar_name = lidar_name
         self.base_frame = base_frame
         self.map_frame = map_frame
         self.bridge_url = bridge_url.rstrip("/") if bridge_url else ""
-        self.mock_mode = mock_mode
         self.perception_backend_name = perception_backend_name
+        self.mock_mode = mock_mode and resolved_backend_name not in {"sim", "zed"}
         self.perception_detections_path = perception_detections_path
         self.detector_backend_name = detector_backend_name
         self.detector_url = detector_url
         self.detector_timeout_s = detector_timeout_s
         self.detector_model = detector_model
+        self._navigation_lock = threading.Lock()
+        self._navigation_thread: threading.Thread | None = None
+        self._navigation_cancel_event: threading.Event | None = None
+        self._navigation_pose_tolerance_m = 0.16
+        self._navigation_heading_switch_m = 0.4
+        self._navigation_yaw_tolerance_rad = 0.3
+        self._navigation_loop_dt_s = 0.1
+        self._navigation_activation_settle_s = 1.2
+        self._navigation_max_vx = 0.35
+        self._navigation_max_vy = 0.20
+        self._navigation_max_vyaw = 0.8
 
         self.maps: dict[str, MapRecord] = {}
         self.active_map_id: str | None = None
@@ -117,6 +132,7 @@ class CapabilityState:
             camera_name=self.camera_name,
             map_frame=self.map_frame,
             base_frame=self.base_frame,
+            bridge_url=self.bridge_url,
             detections_path=self.perception_detections_path,
             default_objects=DEFAULT_OBJECTS,
             detector_backend_name=self.detector_backend_name,
@@ -125,6 +141,7 @@ class CapabilityState:
             detector_model=self.detector_model,
         )
         self._load()
+        self._refresh_sim_map_landmarks()
 
     def _load(self) -> None:
         if not self.state_path.exists():
@@ -216,6 +233,197 @@ class CapabilityState:
         }
         self.state_path.write_text(json.dumps(payload, indent=2) + "\n")
 
+    def _is_sim_backend(self) -> bool:
+        return isinstance(self.perception_backend, SimPerceptionBackend)
+
+    def _map_landmarks(self) -> list[Landmark]:
+        landmarks = [item for item in DEFAULT_LANDMARKS if item.name != "table"]
+        try:
+            dynamic_landmarks = self.perception_backend.landmarks()
+        except Exception:
+            dynamic_landmarks = []
+
+        if dynamic_landmarks:
+            merged: dict[str, Landmark] = {item.name: item for item in landmarks}
+            for item in dynamic_landmarks:
+                merged[item.name] = item
+            return list(merged.values())
+
+        if self._is_sim_backend():
+            return landmarks
+        return list(DEFAULT_LANDMARKS)
+
+    def _refresh_sim_map_landmarks(self) -> None:
+        if not self._is_sim_backend():
+            return
+        if self.active_map_id and self.active_map_id in self.maps:
+            self.maps[self.active_map_id].landmarks = self._map_landmarks()
+
+    @staticmethod
+    def _wrap_angle(angle: float) -> float:
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    def _sync_localization_from_bridge(self) -> Pose2D | None:
+        status = self._get_bridge_json("/status", timeout_s=2.0)
+        if not status.get("ok"):
+            return None
+        sim_state = status.get("sim_state") or {}
+        base_pose = sim_state.get("base_pose")
+        if not isinstance(base_pose, dict):
+            return None
+        yaw_deg = base_pose.get("yaw_deg")
+        if yaw_deg is None:
+            return None
+
+        pose = Pose2D(
+            x=float(base_pose["x"]),
+            y=float(base_pose["y"]),
+            yaw=math.radians(float(yaw_deg)),
+            frame=self.map_frame,
+        )
+        self.localization.pose = pose
+        self.localization.updated_at = utc_now_iso()
+        return pose
+
+    def _start_navigation_controller(self, *, goal_name: str | None, goal_pose: Pose2D) -> None:
+        self._stop_navigation_controller(send_stop=False)
+        cancel_event = threading.Event()
+        worker = threading.Thread(
+            target=self._run_navigation_controller,
+            args=(goal_name, goal_pose, cancel_event),
+            daemon=True,
+        )
+        with self._navigation_lock:
+            self._navigation_cancel_event = cancel_event
+            self._navigation_thread = worker
+        worker.start()
+
+    def _stop_navigation_controller(self, *, send_stop: bool) -> None:
+        with self._navigation_lock:
+            cancel_event = self._navigation_cancel_event
+            worker = self._navigation_thread
+            self._navigation_cancel_event = None
+            self._navigation_thread = None
+
+        if cancel_event is not None:
+            cancel_event.set()
+
+        if send_stop and self.bridge_url:
+            self._post_bridge_json("/stop", {})
+
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
+
+    def _complete_navigation(self, *, goal_name: str | None, current_pose: Pose2D) -> None:
+        self.localization.pose = current_pose
+        self.localization.message = "Localization updated from the live simulator pose."
+        self.localization.updated_at = utc_now_iso()
+        self.navigation.status = TaskStatus.SUCCEEDED
+        self.navigation.last_result = (
+            f"Reached '{goal_name or 'goal'}' at ({current_pose.x:.2f}, {current_pose.y:.2f}, {current_pose.yaw:.2f})."
+        )
+        self.navigation.updated_at = utc_now_iso()
+        self.save()
+
+    def _fail_navigation(self, message: str) -> None:
+        self.navigation.status = TaskStatus.FAILED
+        self.navigation.last_result = message
+        self.navigation.updated_at = utc_now_iso()
+        self.save()
+
+    def _wait_for_navigation_completion(self, *, timeout_s: float) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.1, timeout_s)
+        while time.monotonic() < deadline:
+            if self.navigation.status == TaskStatus.SUCCEEDED:
+                return {"ok": True}
+            if self.navigation.status in {TaskStatus.FAILED, TaskStatus.BLOCKED, TaskStatus.IDLE}:
+                return {"ok": False, "error": self.navigation.last_result}
+            time.sleep(0.1)
+        return {
+            "ok": False,
+            "error": f"Navigation timed out after {timeout_s:.1f}s while moving toward {self.navigation.goal_name or 'the goal'}.",
+        }
+
+    def _run_navigation_controller(
+        self,
+        goal_name: str | None,
+        goal_pose: Pose2D,
+        cancel_event: threading.Event,
+    ) -> None:
+        activate_result = self._post_bridge_json("/activate", {})
+        if not activate_result.get("ok"):
+            self._fail_navigation(
+                activate_result.get("error", "Failed to activate the walking policy before navigation.")
+            )
+            return
+
+        time.sleep(self._navigation_activation_settle_s)
+        last_status_update = 0.0
+
+        while not cancel_event.is_set():
+            current_pose = self._sync_localization_from_bridge()
+            if current_pose is None:
+                self._post_bridge_json("/stop", {})
+                self._fail_navigation("Navigation lost the live simulator pose while walking toward the goal.")
+                return
+
+            dx_world = goal_pose.x - current_pose.x
+            dy_world = goal_pose.y - current_pose.y
+            distance = math.hypot(dx_world, dy_world)
+            heading_to_goal = math.atan2(dy_world, dx_world) if distance > 1e-6 else goal_pose.yaw
+            target_yaw = heading_to_goal if distance > self._navigation_heading_switch_m else goal_pose.yaw
+            yaw_error = self._wrap_angle(target_yaw - current_pose.yaw)
+            final_yaw_error = self._wrap_angle(goal_pose.yaw - current_pose.yaw)
+
+            if (
+                distance <= self._navigation_pose_tolerance_m
+                and abs(final_yaw_error) <= self._navigation_yaw_tolerance_rad
+            ):
+                self._post_bridge_json("/stop", {})
+                self._complete_navigation(goal_name=goal_name, current_pose=current_pose)
+                with self._navigation_lock:
+                    if self._navigation_cancel_event is cancel_event:
+                        self._navigation_cancel_event = None
+                    if self._navigation_thread is threading.current_thread():
+                        self._navigation_thread = None
+                return
+
+            cos_yaw = math.cos(current_pose.yaw)
+            sin_yaw = math.sin(current_pose.yaw)
+            error_forward = cos_yaw * dx_world + sin_yaw * dy_world
+            error_lateral = -sin_yaw * dx_world + cos_yaw * dy_world
+
+            vx = max(-self._navigation_max_vx, min(self._navigation_max_vx, 0.9 * error_forward))
+            vy = max(-self._navigation_max_vy, min(self._navigation_max_vy, 0.9 * error_lateral))
+            vyaw = max(-self._navigation_max_vyaw, min(self._navigation_max_vyaw, 1.6 * yaw_error))
+
+            if abs(yaw_error) > 0.75:
+                vx *= 0.25
+                vy *= 0.25
+            elif abs(yaw_error) > 0.35:
+                vx *= 0.6
+
+            move_result = self._post_bridge_json("/move", {"vx": vx, "vy": vy, "vyaw": vyaw})
+            if not move_result.get("ok"):
+                self._post_bridge_json("/stop", {})
+                self._fail_navigation(
+                    move_result.get("error", "Navigation failed while issuing bridge move commands.")
+                )
+                return
+
+            now = time.monotonic()
+            if now - last_status_update >= 0.4:
+                self.navigation.status = TaskStatus.ACTIVE
+                self.navigation.last_result = (
+                    f"Walking toward '{goal_name or 'goal'}' with {distance:.2f}m remaining."
+                )
+                self.navigation.updated_at = utc_now_iso()
+                last_status_update = now
+
+            time.sleep(self._navigation_loop_dt_s)
+
+        self._post_bridge_json("/stop", {})
+
     def status_snapshot(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -246,6 +454,12 @@ class CapabilityState:
         description = payload.get("description") or "Persistent map built from LiDAR and camera observations."
         source = payload.get("source") or "live_scan"
         builder = payload.get("builder") or "lidar_mapping_pipeline"
+        landmarks = self._map_landmarks()
+        if self._is_sim_backend() and not any(item.name == "table" for item in landmarks):
+            return {
+                "ok": False,
+                "error": "Sim map build requires the live tabletop scene so the table landmark can be derived from the simulator.",
+            }
 
         record = MapRecord(
             map_id=map_id,
@@ -253,11 +467,12 @@ class CapabilityState:
             source=source,
             builder=builder,
             description=description,
-            landmarks=DEFAULT_LANDMARKS,
+            landmarks=landmarks,
             metadata={
                 "map_once_then_localize": True,
                 "camera_name": self.camera_name,
                 "lidar_name": self.lidar_name,
+                "perception_backend": self.perception_backend.describe().get("name"),
             },
         )
         self.maps[map_id] = record
@@ -279,6 +494,8 @@ class CapabilityState:
             return {"ok": False, "error": f"Unknown map '{map_id}'."}
 
         self.active_map_id = map_id
+        if self._is_sim_backend():
+            self.maps[map_id].landmarks = self._map_landmarks()
         self.navigation.map_id = map_id
         self.localization.map_id = map_id
         self.localization.updated_at = utc_now_iso()
@@ -308,7 +525,7 @@ class CapabilityState:
             status=TaskStatus.READY,
             map_id=map_id,
             method=payload.get("method", "lidar_global_localization"),
-            confidence=0.86 if self.mock_mode else 0.0,
+            confidence=0.86 if self.mock_mode else (0.92 if self._is_sim_backend() else 0.0),
             pose=Pose2D(**initial_pose),
             message="Localized against the saved map. Navigation may now use persistent map coordinates.",
             updated_at=utc_now_iso(),
@@ -319,6 +536,8 @@ class CapabilityState:
         return {"ok": True, "localization": to_dict(self.localization)}
 
     def localization_status(self) -> dict[str, Any]:
+        if self._is_sim_backend() and self.localization.status == TaskStatus.READY:
+            self._sync_localization_from_bridge()
         return {"ok": True, "localization": to_dict(self.localization)}
 
     def navigate(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -343,6 +562,19 @@ class CapabilityState:
         else:
             return {"ok": False, "error": "Provide either 'goal_name' or 'goal_pose'."}
 
+        if self._is_sim_backend():
+            if not self.bridge_url:
+                return {
+                    "ok": False,
+                    "error": "Sim navigation requires a live bridge URL so locomotion commands can be issued.",
+                }
+            current_pose = self._sync_localization_from_bridge()
+            if current_pose is None:
+                return {
+                    "ok": False,
+                    "error": "Sim navigation could not read the current robot pose from the bridge.",
+                }
+
         self.navigation = NavigationState(
             status=TaskStatus.SUCCEEDED if self.mock_mode else TaskStatus.ACTIVE,
             map_id=self.localization.map_id,
@@ -351,7 +583,11 @@ class CapabilityState:
             last_result=(
                 "Reached the requested approach pose near the target workspace."
                 if self.mock_mode
-                else "Navigation started."
+                else (
+                    "Navigation controller is walking the robot toward the requested goal."
+                    if self._is_sim_backend()
+                    else "Navigation started."
+                )
             ),
             updated_at=utc_now_iso(),
         )
@@ -360,8 +596,13 @@ class CapabilityState:
             self.localization.pose = resolved_pose
             self.localization.updated_at = utc_now_iso()
             self.localization.message = "Localization updated after navigation."
+        elif self._is_sim_backend():
+            self.localization.message = f"Walking toward '{goal_name or 'goal'}' using the simulator navigation controller."
+            self.localization.updated_at = utc_now_iso()
 
         self.save()
+        if self._is_sim_backend():
+            self._start_navigation_controller(goal_name=goal_name, goal_pose=resolved_pose)
         return {
             "ok": True,
             "navigation": to_dict(self.navigation),
@@ -369,9 +610,17 @@ class CapabilityState:
         }
 
     def navigation_status(self) -> dict[str, Any]:
-        return {"ok": True, "navigation": to_dict(self.navigation)}
+        if self._is_sim_backend() and self.localization.status == TaskStatus.READY:
+            self._sync_localization_from_bridge()
+        return {
+            "ok": True,
+            "navigation": to_dict(self.navigation),
+            "localization": to_dict(self.localization),
+        }
 
     def cancel_navigation(self) -> dict[str, Any]:
+        if self._is_sim_backend():
+            self._stop_navigation_controller(send_stop=True)
         self.navigation.status = TaskStatus.IDLE
         self.navigation.last_result = "Navigation canceled."
         self.navigation.updated_at = utc_now_iso()
@@ -422,7 +671,7 @@ class CapabilityState:
             "ok": True,
             "object": to_dict(selected),
             "message": (
-                "Object pose returned in the map frame because localization is active and the ZED observation was transformed into the robot map frame."
+                "Object pose returned in the map frame because localization is active and the latest perception observation was transformed into the robot map frame."
                 if selected.pose.frame == self.map_frame
                 else "Object pose returned in the base frame because localization is not ready yet."
             ),
@@ -479,7 +728,7 @@ class CapabilityState:
         if not self.mock_mode and not isinstance(self.perception_backend, MockPerceptionBackend):
             return {
                 "ok": False,
-                "error": "Real face recognition is not wired into the ZED perception backend yet. Add a face embedding / recognition adapter before using this on the robot.",
+                "error": "Live face recognition is not wired into the active perception backend yet. Add a face embedding / recognition adapter before using this on the robot.",
             }
 
         min_confidence = float(payload.get("min_confidence", 0.75))
@@ -700,6 +949,31 @@ class CapabilityState:
             )
             return {"ok": False, "task": to_dict(result)}
 
+        if self._is_sim_backend():
+            wait_result = self._wait_for_navigation_completion(
+                timeout_s=float(payload.get("navigation_timeout_s", 30.0))
+            )
+            if not wait_result.get("ok"):
+                result = PickTaskResult(
+                    status=TaskStatus.FAILED,
+                    task="pick_object",
+                    object_label=object_label,
+                    color=color,
+                    support_surface=support_surface,
+                    map_id=self.active_map_id,
+                    steps=steps
+                    + [
+                        TaskStep(
+                            "navigate_to_workspace",
+                            TaskStatus.FAILED,
+                            wait_result.get("error", "Navigation controller did not reach the workspace."),
+                        )
+                    ],
+                    selected_object=selected,
+                    final_message="Task failed because navigation could not reach the manipulation approach pose.",
+                )
+                return {"ok": False, "task": to_dict(result)}
+
         steps.append(
             TaskStep(
                 "navigate_to_workspace",
@@ -728,7 +1002,7 @@ class CapabilityState:
             TaskStep(
                 "close_range_refinement",
                 TaskStatus.SUCCEEDED,
-                "Refined the target pose from the latest close-range ZED observation.",
+                "Refined the target pose from the latest close-range perception observation.",
             )
         )
 
@@ -835,6 +1109,10 @@ class CapabilityState:
         return {"ok": True, "task": to_dict(result)}
 
     def _find_landmark(self, map_id: str, goal_name: str) -> Landmark | None:
+        if self._is_sim_backend():
+            for landmark in self._map_landmarks():
+                if landmark.name == goal_name:
+                    return landmark
         record = self.maps.get(map_id)
         if not record:
             return None
@@ -1046,7 +1324,6 @@ class CapabilityState:
         payload = {
             "active_arm": arm,
             "frame": grasp_candidate.grasp_frame,
-            "navigate_cmd": [0.0, 0.0, 0.0],
             "pregrasp_pose": self._pose3d_to_wrist_command(grasp_candidate.pregrasp_pose),
             "grasp_pose": self._pose3d_to_wrist_command(grasp_candidate.grasp_pose),
             "retreat_pose": self._pose3d_to_wrist_command(retreat_pose),
@@ -1059,7 +1336,17 @@ class CapabilityState:
             "settle_time_s": settle_time_s,
             "grip_settle_s": grip_settle_s,
         }
-        return self._post_bridge_json("/manipulation/pick_sequence", payload)
+        pick_timeout_s = max(
+            12.0,
+            3.0
+            + float(payload.get("pregrasp_move_time_s", move_time_s))
+            + float(payload.get("grasp_move_time_s", grasp_move_time_s))
+            + float(payload.get("retreat_move_time_s", retreat_move_time_s))
+            + 3.0 * float(payload.get("settle_time_s", settle_time_s))
+            + float(payload.get("grip_settle_s", grip_settle_s))
+            + (float(payload.get("hand_open_settle_s", 0.25)) if payload.get("open_hand_first", open_hand_first) else 0.0),
+        )
+        return self._post_bridge_json("/manipulation/pick_sequence", payload, timeout_s=pick_timeout_s)
 
     def _build_retreat_pose(self, grasp_candidate: GraspCandidate, *, retreat_offset_m: float = 0.04) -> Pose3D:
         retreat_z = max(grasp_candidate.pregrasp_pose.z, grasp_candidate.grasp_pose.z + retreat_offset_m)
@@ -1113,14 +1400,45 @@ class CapabilityState:
         refresh_result = self.scene({"label": selected.label, "color": selected.color})
         if refresh_result.get("ok"):
             refreshed_scene = self._scene_from_dict(refresh_result["scene"])
-            still_visible = any(self._same_object(item, selected) for item in refreshed_scene.objects)
-            if not still_visible:
+            refreshed_matches = [
+                item for item in refreshed_scene.objects if self._same_object(item, selected)
+            ]
+            if not refreshed_matches:
                 return {
                     "ok": True,
                     "status": TaskStatus.SUCCEEDED.value,
                     "method": "perception_scene_refresh",
-                    "detail": "A fresh ZED scene refresh no longer sees the target on the workspace after the staged pick sequence.",
+                    "detail": "A fresh perception scene refresh no longer sees the target on the workspace after the staged pick sequence.",
                 }
+
+            if self._is_sim_backend():
+                if any(item.support_surface == "gripper" for item in refreshed_matches):
+                    return {
+                        "ok": True,
+                        "status": TaskStatus.SUCCEEDED.value,
+                        "method": "sim_scene_refresh",
+                        "detail": "The refreshed sim perception still sees the target, but it is attached to the gripper instead of resting on the table.",
+                    }
+                if any(item.support_surface != "table" for item in refreshed_matches):
+                    return {
+                        "ok": True,
+                        "status": TaskStatus.SUCCEEDED.value,
+                        "method": "sim_scene_refresh",
+                        "detail": "The refreshed sim perception still sees the target, but it is no longer supported by the table.",
+                    }
+                return {
+                    "ok": True,
+                    "status": TaskStatus.FAILED.value,
+                    "method": "sim_scene_refresh",
+                    "detail": "The refreshed sim perception still sees the target on the table after the staged pick sequence.",
+                }
+        elif self._is_sim_backend():
+            return {
+                "ok": True,
+                "status": TaskStatus.ACTIVE.value,
+                "method": "sim_scene_refresh",
+                "detail": "Sim-backed verification could not refresh the tabletop scene after the staged pick sequence.",
+            }
 
         all_stages_ok = all(stage.get("ok", False) for stage in bridge_execution.get("stages", []))
         if all_stages_ok and bridge_execution.get("stages"):
@@ -1130,7 +1448,7 @@ class CapabilityState:
                 "method": "bridge_execution_trust",
                 "detail": (
                     "All bridge stages succeeded (pregrasp, descend, grip, retreat). "
-                    "Marked as succeeded based on execution result while the live ZED verification still sees the target or is inconclusive."
+                    "Marked as succeeded based on execution result while the live perception refresh is inconclusive."
                 ),
             }
 
@@ -1141,7 +1459,13 @@ class CapabilityState:
             "detail": "One or more bridge stages did not complete, or the refreshed scene is still inconclusive. Verification is pending.",
         }
 
-    def _post_bridge_json(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_bridge_json(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
         url = f"{self.bridge_url}{endpoint}"
         request = urllib_request.Request(
             url,
@@ -1150,7 +1474,30 @@ class CapabilityState:
             method="POST",
         )
         try:
-            with urllib_request.urlopen(request, timeout=5.0) as response:
+            with urllib_request.urlopen(request, timeout=timeout_s) as response:
+                return json.loads(response.read().decode())
+        except urllib_error.HTTPError as exc:
+            body = exc.read().decode() if exc.fp is not None else ""
+            try:
+                detail = json.loads(body)
+            except json.JSONDecodeError:
+                detail = {"error": body or str(exc)}
+            return {
+                "ok": False,
+                "status_code": exc.code,
+                **detail,
+            }
+        except urllib_error.URLError as exc:
+            return {
+                "ok": False,
+                "error": f"Bridge request failed: {exc.reason}",
+            }
+
+    def _get_bridge_json(self, endpoint: str, *, timeout_s: float = 5.0) -> dict[str, Any]:
+        url = f"{self.bridge_url}{endpoint}"
+        request = urllib_request.Request(url, method="GET")
+        try:
+            with urllib_request.urlopen(request, timeout=timeout_s) as response:
                 return json.loads(response.read().decode())
         except urllib_error.HTTPError as exc:
             body = exc.read().decode() if exc.fp is not None else ""

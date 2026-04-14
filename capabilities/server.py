@@ -117,7 +117,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--perception-backend",
         default=os.environ.get("PERCEPTION_BACKEND"),
-        help="Perception backend to use: 'mock' or 'zed'. Defaults to 'mock' in mock mode and 'zed' in real-backend mode.",
+        help="Perception backend to use: 'mock', 'sim', or 'zed'. Defaults to 'mock' in mock mode and 'zed' in real-backend mode.",
     )
     parser.add_argument(
         "--perception-detections-path",
@@ -176,8 +176,8 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), CapabilityHandler)
     print(f"[CAPABILITIES] Server listening on http://{args.host}:{args.port}")
     print(f"[CAPABILITIES] State file: {args.state_path}")
-    print(f"[CAPABILITIES] Camera={args.camera_name} LiDAR={args.lidar_name} mock_mode={state.mock_mode}")
-    print(f"[CAPABILITIES] Bridge={args.bridge_url}")
+    print(f"[CAPABILITIES] Camera={state.camera_name} LiDAR={state.lidar_name} mock_mode={state.mock_mode}")
+    print(f"[CAPABILITIES] Bridge={state.bridge_url}")
     print(f"[CAPABILITIES] Perception={state.perception_backend.describe()}")
     try:
         server.serve_forever()
